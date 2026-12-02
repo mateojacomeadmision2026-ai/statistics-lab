@@ -165,19 +165,22 @@ export function makeDistribution(id: DistId, P: DistParams): DistResult {
       if (!(l > 0) || l > 500) return { valid: false, reason: 'λ debe estar en (0, 500].' };
       const pmf = (k: number) => (!Number.isInteger(k) || k < 0 ? 0 : Math.exp(k * Math.log(l) - l - lgamma(k + 1)));
       const hi = Math.ceil(l + 6 * Math.sqrt(l) + 5);
+      // Para λ ≤ 500 la cola más allá de este límite es menor que la precisión de number.
+      const cutoff = Math.ceil(l + 12 * Math.sqrt(l) + 64);
+      const masses = [Math.exp(-l)];
+      for (let k = 1; k <= cutoff; k++) masses.push(masses[k - 1] * (l / k));
       const cum: number[] = [];
+      const mode = Math.floor(l);
       let acc = 0;
-      for (let k = 0; k <= hi; k++) cum.push((acc += pmf(k)));
+      for (let k = 0; k <= mode; k++) cum[k] = acc += masses[k];
+      let tail = 0;
+      for (let k = cutoff; k > mode; k--) {
+        cum[k] = 1 - tail;
+        tail += masses[k];
+      }
       return {
         id, discrete: true, valid: true, f: pmf,
-        cdf: (x) => {
-          if (x < 0) return 0;
-          const k = Math.floor(x);
-          if (k <= hi) return Math.min(1, cum[k]);
-          let a2 = cum[hi];
-          for (let j = hi + 1; j <= k; j++) a2 += pmf(j);
-          return Math.min(1, a2);
-        },
+        cdf: (x) => x < 0 ? 0 : x >= cutoff ? 1 : cum[Math.floor(x)],
         mean: l, variance: l, support: [0, Infinity], plotRange: [-0.5, hi + 0.5],
       };
     }

@@ -4,7 +4,7 @@ import { NAV, TAB_PATHS, activeNav } from './ui/nav';
 import { Icon } from './ui/Icon';
 import { GlobalSearch } from './ui/GlobalSearch';
 import { ToastHost, toast } from './ui/controls';
-import { useStore, onSaveStatus } from './storage/store';
+import { useStore, onSaveStatus, flush, type SaveStatus } from './storage/store';
 import { setDefaultDigits } from './core/math/format';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 
@@ -48,7 +48,7 @@ export default function App() {
   const route = useRoute();
   const [searchOpen, setSearchOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [save, setSave] = useState<'guardando' | 'guardado'>('guardado');
+  const [save, setSave] = useState<SaveStatus>('guardado');
   useApplySettings();
   useEffect(() => onSaveStatus(setSave), []);
   const nav = activeNav(route.path);
@@ -114,7 +114,9 @@ export default function App() {
         <header className="topbar">
           <h1>{nav.label}</h1>
           <div className="spacer" />
-          <span className="save-dot" aria-live="polite">{save === 'guardando' ? 'Guardando…' : ''}</span>
+          <span className="save-dot" aria-live="polite">{save === 'guardando' && 'Guardando…'}
+            {save === 'temporal' && 'Guardado temporal'}
+            {save === 'error' && <button type="button" className="btn small" onClick={() => { void flush().catch(() => {}); }}>Error de guardado · Reintentar</button>}</span>
           <button className="search-btn" onClick={() => setSearchOpen(true)} aria-label="Buscar (Ctrl o ⌘ + K)">
             <Icon name="search" size={16} />
             <span className="label">Buscar</span>

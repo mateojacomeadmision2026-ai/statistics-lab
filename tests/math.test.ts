@@ -277,6 +277,9 @@ describe('Distribuciones', () => {
     const d = D('poisson', { lambda: 4 });
     expect(d.f(2)).toBeCloseTo(0.146525, 6);
     expect(d.cdf(4)).toBeCloseTo(0.628837, 6);
+    expect(d.cdf(1e9)).toBe(1);
+    expect(d.cdf(Infinity)).toBe(1);
+    expect(M.intervalProbability(d, 0, 1e9)).toBe(1);
   });
   it('uniformes y Bernoulli', () => {
     expect(D('uniforme-discreta', { a: 1, b: 6 }).variance).toBeCloseTo(35 / 12, 12);

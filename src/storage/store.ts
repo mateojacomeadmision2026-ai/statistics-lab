@@ -4,7 +4,7 @@
  * Incluye versión de esquema, migraciones, copia de seguridad y restauración.
  */
 import { useSyncExternalStore } from 'react';
-import { idbGetAll, idbSet, idbClear } from './idb';
+import { idbGetAll, idbSetMany, idbClear, getBackend } from './idb';
 import type { QuantileMethod } from '../core/math/quantiles';
 
 export const SCHEMA_VERSION = 2;
@@ -169,7 +169,7 @@ export function migrate(raw: Record<string, unknown>): AppState {
   for (const k of KEYS) {
     if (s[k] === undefined) continue;
     const bv = (base as unknown as Record<string, unknown>)[k];
-    if (bv && typeof bv === 'object' && !Array.isArray(bv) && typeof s[k] === 'object' && !Array.isArray(s[k]))
+    if (bv && typeof bv === 'object' && !Array.isArray(bv) && s[k] !== null && typeof s[k] === 'object' && !Array.isArray(s[k]))
       merged[k] = { ...(bv as object), ...(s[k] as object) };
     else merged[k] = s[k];
   }
@@ -183,33 +183,66 @@ let loaded = false;
 const listeners = new Set<() => void>();
 const dirty = new Set<Key>();
 let timer: ReturnType<typeof setTimeout> | null = null;
-let saveListeners: ((status: 'guardando' | 'guardado') => void)[] = [];
+export type SaveStatus = 'guardando' | 'guardado' | 'temporal' | 'error';
+let saveStatus: SaveStatus = 'guardado';
+const saveListeners = new Set<(status: SaveStatus) => void>();
+let writes = Promise.resolve();
 
-export function onSaveStatus(fn: (s: 'guardando' | 'guardado') => void) {
-  saveListeners.push(fn);
-  return () => {
-    saveListeners = saveListeners.filter((f) => f !== fn);
-  };
+export function onSaveStatus(fn: (status: SaveStatus) => void) {
+  saveListeners.add(fn);
+  fn(saveStatus);
+  return () => { saveListeners.delete(fn); };
+}
+
+function reportSaveStatus(status: SaveStatus) {
+  saveStatus = status;
+  saveListeners.forEach((fn) => fn(status));
+}
+
+function enqueueWrite(write: () => Promise<void>): Promise<void> {
+  const next = writes.then(write);
+  writes = next.catch(() => {});
+  return next;
+}
+
+function cancelSaveTimer() {
+  if (timer !== null) clearTimeout(timer);
+  timer = null;
 }
 
 function scheduleSave() {
-  if (timer) clearTimeout(timer);
-  saveListeners.forEach((f) => f('guardando'));
-  timer = setTimeout(flush, 350);
+  cancelSaveTimer();
+  reportSaveStatus('guardando');
+  timer = setTimeout(() => { void flush().catch(() => {}); }, 350);
 }
 
-export async function flush() {
-  timer = null;
-  const keys = [...dirty];
-  dirty.clear();
-  await Promise.all(keys.map((k) => idbSet(k, state[k])));
-  saveListeners.forEach((f) => f('guardado'));
+function reportSaved() {
+  if (dirty.size === 0) reportSaveStatus(getBackend() === 'memoria' ? 'temporal' : 'guardado');
+}
+
+export function flush(): Promise<void> {
+  cancelSaveTimer();
+  return enqueueWrite(async () => {
+    if (dirty.size === 0) return;
+    reportSaveStatus('guardando');
+    const keys = [...dirty];
+    dirty.clear();
+    try {
+      await idbSetMany(keys.map((key) => [key, state[key]]));
+    } catch (error) {
+      keys.forEach((key) => dirty.add(key));
+      reportSaveStatus('error');
+      throw error;
+    }
+    reportSaved();
+  });
 }
 
 export async function loadState(): Promise<AppState> {
   const raw = await idbGetAll();
   state = Object.keys(raw).length ? migrate(raw) : initialState();
   loaded = true;
+  reportSaved();
   listeners.forEach((l) => l());
   return state;
 }
@@ -219,8 +252,10 @@ export const getState = () => state;
 
 export function setState(updater: (s: AppState) => Partial<AppState>) {
   const patch = updater(state);
+  const keys = Object.keys(patch) as Key[];
+  if (keys.length === 0) return;
   state = { ...state, ...patch };
-  for (const k of Object.keys(patch) as Key[]) dirty.add(k);
+  for (const key of keys) dirty.add(key);
   listeners.forEach((l) => l());
   scheduleSave();
 }
@@ -289,6 +324,58 @@ export function exportBackup(): string {
   return JSON.stringify({ app: 'statistics-lab', exportedAt: new Date().toISOString(), data: state }, null, 2);
 }
 
+type ValueCheck = (value: unknown) => boolean;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const isText: ValueCheck = (value) => typeof value === 'string';
+const isNumber: ValueCheck = (value) => typeof value === 'number' && Number.isFinite(value);
+const isBoolean: ValueCheck = (value) => typeof value === 'boolean';
+const arrayOf = (check: ValueCheck): ValueCheck => (value) => Array.isArray(value) && value.every(check);
+const recordOf = (check: ValueCheck): ValueCheck => (value) => isRecord(value) && Object.values(value).every(check);
+const fields = (checks: Record<string, ValueCheck>): ValueCheck => (value) =>
+  isRecord(value) && Object.entries(checks).every(([key, check]) => check(value[key]));
+const optional = (check: ValueCheck): ValueCheck => (value) => value === undefined || check(value);
+const nullable = (check: ValueCheck): ValueCheck => (value) => value === null || check(value);
+const oneOf = (...values: string[]): ValueCheck => (value) => typeof value === 'string' && values.includes(value);
+
+const examItem = fields({ id: isText, topic: isText, module: isNumber, correct: isBoolean, timeMs: isNumber, chosen: nullable(isText), answer: isText });
+const validBackupState = fields({
+  settings: fields({
+    theme: oneOf('auto', 'claro', 'oscuro'), accent: isText, textScale: isNumber,
+    reduceMotion: oneOf('auto', 'si', 'no'), palette: oneOf('estandar', 'daltonismo', 'alto-contraste'),
+    digits: (value) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 10,
+    quantileMethod: (value) => typeof value === 'string' && /^tipo[1-9]$/.test(value),
+    dailyGoal: isNumber, showExtensions: isBoolean,
+  }),
+  progress: fields({
+    lessonsCompleted: recordOf(isNumber), lessonsVisited: recordOf(isNumber),
+    attempts: arrayOf(fields({
+      id: isText, topic: isText, module: isNumber, correct: isBoolean, ts: isNumber, timeMs: isNumber,
+      errorTag: optional(isText), source: oneOf('banco', 'simulacro', 'diagnostico', 'leccion'), level: optional(isNumber),
+    })),
+    exams: arrayOf(fields({
+      id: isText, ts: isNumber, mode: oneOf('examen', 'practica'), modules: arrayOf(isNumber), level: isNumber,
+      total: isNumber, correct: isNumber, score1000: isNumber, durationMs: isNumber, items: arrayOf(examItem),
+    })),
+    errorLog: arrayOf(fields({ tag: isText, ts: isNumber, context: isText })),
+    diagnostic: nullable(fields({ ts: isNumber, byModule: recordOf(fields({ correct: isNumber, total: isNumber })) })),
+    experimentsDone: recordOf(isNumber),
+  }),
+  notes: recordOf(fields({ id: isText, lessonId: optional(isText), title: isText, body: isText, updated: isNumber, created: isNumber })),
+  flashcards: recordOf(fields({
+    id: isText, front: isText, back: isText, lessonId: optional(isText), ef: isNumber, interval: isNumber,
+    reps: isNumber, due: isNumber, lapses: isNumber, created: isNumber,
+  })),
+  favorites: fields({ formulas: arrayOf(isText), lessons: arrayOf(isText), glossary: arrayOf(isText) }),
+  bookmarks: arrayOf(fields({ id: isText, label: isText, route: isText, ts: isNumber })),
+  datasets: recordOf(fields({ id: isText, name: isText, columns: arrayOf(isText), rows: arrayOf(arrayOf(nullable(isText))), updated: isNumber })),
+  experiments: arrayOf(fields({
+    id: isText, experiment: isText, title: isText, seed: isText, params: isRecord,
+    prediction: isText, conclusion: isText, ts: isNumber,
+  })),
+  calendar: recordOf(arrayOf(fields({ text: isText, done: isBoolean }))),
+});
+
 export function validateBackup(text: string): { ok: true; data: AppState } | { ok: false; reason: string } {
   let parsed: unknown;
   try {
@@ -296,29 +383,52 @@ export function validateBackup(text: string): { ok: true; data: AppState } | { o
   } catch {
     return { ok: false, reason: 'El archivo no es JSON válido.' };
   }
-  const p = parsed as { app?: string; data?: Record<string, unknown> };
-  if (!p || p.app !== 'statistics-lab' || !p.data || typeof p.data !== 'object') return { ok: false, reason: 'El archivo no es una copia de seguridad de Statistics Lab.' };
-  if (typeof p.data.schemaVersion === 'number' && (p.data.schemaVersion as number) > SCHEMA_VERSION)
+  if (!isRecord(parsed) || parsed.app !== 'statistics-lab' || !isRecord(parsed.data))
+    return { ok: false, reason: 'El archivo no es una copia de seguridad de Statistics Lab.' };
+  const raw = parsed.data;
+  const version = raw.schemaVersion;
+  if (typeof version === 'number' && version > SCHEMA_VERSION)
     return { ok: false, reason: 'La copia procede de una versión más reciente de la aplicación.' };
-  return { ok: true, data: migrate(p.data) };
+  const invalid = { ok: false as const, reason: 'La copia contiene datos incompletos o de un tipo incorrecto.' };
+  if (version !== undefined && version !== 1 && version !== SCHEMA_VERSION) return invalid;
+  if (['settings', 'progress', 'favorites'].some((key) => key in raw && !isRecord(raw[key]))) return invalid;
+  const data = migrate(raw);
+  return validBackupState(data) ? { ok: true, data } : invalid;
 }
 
-export async function restoreBackup(data: AppState) {
-  state = data;
-  KEYS.forEach((k) => dirty.add(k));
-  listeners.forEach((l) => l());
-  await flush();
+function replaceState(data: AppState, persist: () => Promise<void>): Promise<void> {
+  cancelSaveTimer();
+  return enqueueWrite(async () => {
+    const previous = state;
+    const previousStatus = saveStatus;
+    reportSaveStatus('guardando');
+    try {
+      await persist();
+    } catch (error) {
+      if (dirty.size > 0) scheduleSave();
+      else reportSaveStatus(previousStatus);
+      throw error;
+    }
+    const concurrentChanges = KEYS.filter((key) => dirty.has(key) && state[key] !== previous[key]);
+    state = { ...data, ...Object.fromEntries(concurrentChanges.map((key) => [key, state[key]])) };
+    dirty.clear();
+    concurrentChanges.forEach((key) => dirty.add(key));
+    listeners.forEach((listener) => listener());
+    reportSaved();
+  });
 }
 
-export async function resetAll() {
-  await idbClear();
-  state = initialState();
-  listeners.forEach((l) => l());
+export function restoreBackup(data: AppState): Promise<void> {
+  return replaceState(data, () => idbSetMany(KEYS.map((key) => [key, data[key]])));
+}
+
+export function resetAll(): Promise<void> {
+  return replaceState(initialState(), idbClear);
 }
 
 // Guardado inmediato al ocultar la página (cierre de pestaña o cambio de aplicación en iPad).
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && dirty.size) void flush();
+    if (document.visibilityState === 'hidden' && dirty.size) void flush().catch(() => {});
   });
 }

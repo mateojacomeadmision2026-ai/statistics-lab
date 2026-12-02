@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { MODULES, LESSONS, FORMULAS, GLOSSARY } from '../src/content';
 import { TEMPLATES } from '../src/core/exercises/generators';
 import { EXPERIMENTS } from '../src/pages/lab/experiments-meta';
@@ -7,7 +7,7 @@ import * as S from '../src/core/math/solver';
 import * as M from '../src/core/math';
 import { runSimulation } from '../src/core/sim/engine';
 import { review, newCardState } from '../src/core/pedagogy/srs';
-import { migrate, validateBackup, initialState, SCHEMA_VERSION } from '../src/storage/store';
+import { migrate, validateBackup, initialState, SCHEMA_VERSION, flush, getState, onSaveStatus, restoreBackup, setState, type SaveStatus } from '../src/storage/store';
 
 describe('Integridad del contenido', () => {
   it('seis módulos obligatorios con lecciones', () => {
@@ -142,7 +142,64 @@ describe('Tutor, repaso espaciado y almacenamiento', () => {
     expect(m.progress.lessonsCompleted).toEqual({ a: 1 });
     expect(validateBackup('no json').ok).toBe(false);
     expect(validateBackup(JSON.stringify({ app: 'otra' })).ok).toBe(false);
+    const invalid = { app: 'statistics-lab', data: { progress: { attempts: null } } };
+    expect(validateBackup(JSON.stringify(invalid)).ok).toBe(false);
+    expect(validateBackup(JSON.stringify({ app: 'statistics-lab', data: old })).ok).toBe(true);
     const ok = validateBackup(JSON.stringify({ app: 'statistics-lab', data: initialState() }));
     expect(ok.ok).toBe(true);
   });
+});
+
+it('conserva cambios pendientes tras un aborto y rechaza una restauración fallida', async () => {
+  let abort = true;
+  const persisted = new Map<string, unknown>();
+  vi.stubGlobal('indexedDB', {
+    open() {
+      const request = {
+        onsuccess: () => {},
+        result: {
+          transaction() {
+            const pending = new Map<string, unknown>();
+            const tx = {
+              onabort: () => {},
+              oncomplete: () => {},
+              error: new Error('Transacción abortada'),
+              objectStore: () => ({ put: (value: unknown, key: string) => pending.set(key, value) }),
+            };
+            queueMicrotask(() => {
+              if (abort) tx.onabort();
+              else {
+                pending.forEach((value, key) => persisted.set(key, value));
+                tx.oncomplete();
+              }
+            });
+            return tx;
+          },
+        },
+      };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  });
+  const statuses: SaveStatus[] = [];
+  const stop = onSaveStatus((status) => statuses.push(status));
+  try {
+    const notes = { n: { id: 'n', title: 'Dato local', body: '', updated: 1, created: 1 } };
+    setState(() => ({ notes }));
+    await expect(flush()).rejects.toThrow('Transacción abortada');
+    expect(statuses.at(-1)).toBe('error');
+    expect(persisted.has('notes')).toBe(false);
+
+    abort = false;
+    await flush();
+    expect(persisted.get('notes')).toEqual(notes);
+
+    abort = true;
+    await expect(restoreBackup(initialState())).rejects.toThrow('Transacción abortada');
+    expect(getState().notes).toEqual(notes);
+    expect(persisted.get('notes')).toEqual(notes);
+  } finally {
+    stop();
+    vi.unstubAllGlobals();
+  }
 });

@@ -26,8 +26,21 @@ export default function Settings() {
     const v = validateBackup(await f.text());
     if (!v.ok) return toast(v.reason);
     if (!confirm('La restauración reemplazará tu progreso, apuntes y ajustes actuales por los de la copia. ¿Continuar?')) return;
-    await restoreBackup(v.data);
-    toast('Copia de seguridad restaurada');
+    try {
+      await restoreBackup(v.data);
+      toast('Copia de seguridad restaurada');
+    } catch {
+      toast('No se pudo restaurar la copia. Tus datos actuales se conservaron.');
+    }
+  };
+  const doReset = async () => {
+    if (!confirm('Esto borrará permanentemente todo tu progreso, apuntes, tarjetas y datos guardados en este dispositivo. ¿Seguro? Te recomendamos exportar antes una copia.')) return;
+    try {
+      await resetAll();
+      toast('Datos borrados');
+    } catch {
+      toast('No se pudieron borrar los datos guardados.');
+    }
   };
   return (
     <>
@@ -77,7 +90,7 @@ export default function Settings() {
           </div>
           {est && <span className="faint">Espacio usado: {fmt(est.usage / 1024 / 1024, 2)} MB de {fmt(est.quota / 1024 / 1024, 0)} MB disponibles.</span>}
           <span className="faint">Versión del esquema de datos: {SCHEMA_VERSION} (las copias antiguas se migran automáticamente).</span>
-          <button className="btn danger" onClick={async () => { if (confirm('Esto borrará permanentemente todo tu progreso, apuntes, tarjetas y datos guardados en este dispositivo. ¿Seguro? Te recomendamos exportar antes una copia.')) { await resetAll(); toast('Datos borrados'); } }}><Icon name="trash" size={16} /> Borrar todos mis datos…</button>
+          <button className="btn danger" onClick={doReset}><Icon name="trash" size={16} /> Borrar todos mis datos…</button>
         </section>
         <section className="card stack">
           <h3 style={{ margin: 0 }}>Aplicación y funcionamiento sin conexión</h3>

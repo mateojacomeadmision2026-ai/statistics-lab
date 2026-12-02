@@ -5,6 +5,7 @@
 const DB_NAME = 'statistics-lab';
 const STORE = 'kv';
 const VERSION = 1;
+const SNAPSHOT = 'statistics-lab:snapshot';
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -54,52 +55,65 @@ export async function idbGetAll(): Promise<Record<string, unknown>> {
     });
   }
   try {
-    const out: Record<string, unknown> = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i)!;
-      if (k.startsWith('sl:')) out[k.slice(3)] = JSON.parse(localStorage.getItem(k)!);
-    }
+    const data = readLocalStorage();
     backend = 'localstorage';
-    return out;
+    return data;
   } catch {
     backend = 'memoria';
     return Object.fromEntries(memory);
   }
 }
 
-export async function idbSet(key: string, value: unknown): Promise<void> {
+function readLocalStorage(): Record<string, unknown> {
+  const snapshot = localStorage.getItem(SNAPSHOT);
+  if (snapshot !== null) return JSON.parse(snapshot) as Record<string, unknown>;
+
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key?.startsWith('sl:')) out[key.slice(3)] = JSON.parse(localStorage.getItem(key)!);
+  }
+  return out;
+}
+
+async function writeTransaction(db: IDBDatabase, write: (store: IDBObjectStore) => void): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('Se canceló la escritura local.'));
+    try {
+      write(tx.objectStore(STORE));
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
+}
+
+export async function idbSetMany(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
   const db = await openDb();
   if (db) {
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+    await writeTransaction(db, (store) => {
+      for (const [key, value] of entries) store.put(value, key);
     });
-    return;
-  }
-  try {
-    localStorage.setItem('sl:' + key, JSON.stringify(value));
-  } catch {
-    memory.set(key, value);
+  } else if (backend === 'localstorage') {
+    const previous = readLocalStorage();
+    localStorage.setItem(SNAPSHOT, JSON.stringify({ ...previous, ...Object.fromEntries(entries) }));
+  } else {
+    for (const [key, value] of entries) memory.set(key, value);
   }
 }
 
 export async function idbClear(): Promise<void> {
   const db = await openDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  }
+  if (db) await writeTransaction(db, (store) => { store.clear(); });
+  if (backend === 'localstorage') localStorage.setItem(SNAPSHOT, '{}');
   try {
-    for (const k of Object.keys(localStorage)) if (k.startsWith('sl:')) localStorage.removeItem(k);
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith('sl:') || (k === SNAPSHOT && backend !== 'localstorage')) localStorage.removeItem(k);
+    }
   } catch {
-    /* sin almacenamiento */
+    // Puede no haber acceso a localStorage cuando el almacén activo es IndexedDB o memoria.
   }
   memory.clear();
 }
